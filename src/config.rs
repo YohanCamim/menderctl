@@ -1,5 +1,6 @@
 use std::{
     env, fs,
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -48,12 +49,15 @@ impl RuntimeConfig {
             .token
             .clone()
             .unwrap_or_else(|| default_token_path(&server));
-        let token = cli
-            .token_value
-            .clone()
-            .or_else(|| env::var("MENDER_TOKEN").ok())
-            .or(file_config.token_value)
-            .or_else(|| read_token(&token_path).ok());
+        let token = if cli.token.is_some() {
+            read_token(&token_path).ok()
+        } else {
+            cli.token_value
+                .clone()
+                .or_else(|| env::var("MENDER_TOKEN").ok())
+                .or(file_config.token_value)
+                .or_else(|| read_token(&token_path).ok())
+        };
         let login_username = env::var("MENDER_USERNAME").ok().or(file_config.username);
         let login_password = env::var("MENDER_PASSWORD").ok().or(file_config.password);
 
@@ -91,18 +95,29 @@ pub fn default_token_path(server: &str) -> PathBuf {
         .join(file_name)
 }
 
-pub fn save_token(path: &PathBuf, token: &[u8]) -> Result<()> {
+pub fn save_token(path: &Path, token: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
-    fs::write(path, token)
-        .with_context(|| format!("failed to write the token to {}", path.display()))?;
-    set_private_permissions(path)?;
-    Ok(())
+    write_private(path, token)
+        .with_context(|| format!("failed to write the token to {}", path.display()))
 }
 
-fn read_token(path: &PathBuf) -> Result<String> {
+/// Write a file that other users can never read, not even while it is written.
+fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    // The creation mode does not apply to a file that already exists.
+    #[cfg(unix)]
+    file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    file.write_all(contents)
+}
+
+fn read_token(path: &Path) -> Result<String> {
     let token =
         fs::read_to_string(path).with_context(|| format!("failed to read {}", path.display()))?;
     Ok(token.trim().to_owned())
@@ -149,18 +164,6 @@ fn normalize_server(server: &str) -> Result<String> {
     Ok(server.trim_end_matches('/').to_owned())
 }
 
-#[cfg(unix)]
-fn set_private_permissions(path: &PathBuf) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn set_private_permissions(_path: &PathBuf) -> Result<()> {
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -187,6 +190,21 @@ mod tests {
     fn an_explicit_token_file_is_used_for_any_server() {
         let path = token_path(&["--server", "https://one.example", "--token", "my-token"]);
         assert_eq!(path, Path::new("my-token"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_tokens_are_private_even_when_the_file_already_exists() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("menderctl-{}", uuid::Uuid::new_v4()));
+        for _ in 0..2 {
+            super::save_token(&path, b"token").unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), b"token");
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            std::fs::set_permissions(&path, PermissionsExt::from_mode(0o644)).unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

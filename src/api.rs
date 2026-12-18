@@ -27,11 +27,16 @@ const ARTIFACT_LIST: &str = "/api/management/v1/deployments/artifacts/list";
 const DEPLOYMENTS: &str = "/api/management/v1/deployments/deployments";
 const LOGIN: &str = "/api/management/v1/useradm/auth/login";
 
+/// Longest silence accepted from the server while waiting for a response.
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Clone)]
 pub struct MenderApi {
     server: String,
     token: String,
     client: Client,
+    /// Without a read timeout, which would also count the time spent sending.
+    upload_client: Client,
 }
 
 impl MenderApi {
@@ -40,15 +45,28 @@ impl MenderApi {
         token: impl Into<String>,
         skip_verify: bool,
     ) -> Result<Self> {
-        let client = Client::builder()
-            .danger_accept_invalid_certs(skip_verify)
-            .connect_timeout(Duration::from_secs(15))
-            .user_agent(concat!("menderctl/", env!("CARGO_PKG_VERSION")))
-            .build()?;
+        Self::with_read_timeout(server, token, skip_verify, READ_TIMEOUT)
+    }
+
+    fn with_read_timeout(
+        server: impl Into<String>,
+        token: impl Into<String>,
+        skip_verify: bool,
+        read_timeout: Duration,
+    ) -> Result<Self> {
+        let builder = || {
+            Client::builder()
+                .danger_accept_invalid_certs(skip_verify)
+                .connect_timeout(Duration::from_secs(15))
+                .user_agent(concat!("menderctl/", env!("CARGO_PKG_VERSION")))
+        };
+        let client = builder().read_timeout(read_timeout).build()?;
+        let upload_client = builder().build()?;
         Ok(Self {
             server: server.into().trim_end_matches('/').to_owned(),
             token: token.into(),
             client,
+            upload_client,
         })
     }
 
@@ -273,7 +291,7 @@ impl MenderApi {
             .text("description", description.to_owned())
             .part("artifact", part);
         let response = self
-            .authorized(self.client.post(self.url(ARTIFACTS)))
+            .authorized(self.upload_client.post(self.url(ARTIFACTS)))
             .multipart(form)
             .send()
             .await;
@@ -448,7 +466,7 @@ impl MenderApi {
             .part("file", part);
         let response = self
             .authorized(
-                self.client
+                self.upload_client
                     .put(self.url(&format!("{DEVICE_CONNECT}/{device_id}/upload"))),
             )
             .multipart(form)
@@ -586,6 +604,18 @@ impl std::fmt::Display for HttpStatusError {
 }
 
 impl std::error::Error for HttpStatusError {}
+
+/// Whether the server rejected the token or its permissions.
+pub fn is_unauthorized(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<HttpStatusError>()
+        .is_some_and(|error| {
+            matches!(
+                error.status,
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+            )
+        })
+}
 
 /// Whether the same request may succeed later: network failures, rate limiting,
 /// and server-side errors.
@@ -740,7 +770,9 @@ mod tests {
         sync::oneshot,
     };
 
-    use super::{MenderApi, write_download};
+    use std::time::Duration;
+
+    use super::{MenderApi, is_transient, write_download};
 
     async fn mock_server(status: &str, body: &str) -> (String, oneshot::Receiver<String>) {
         mock_server_with_headers(status, body, "").await
@@ -933,5 +965,51 @@ mod tests {
         result.unwrap();
         assert_eq!(contents, "new");
         assert_eq!(files, 1);
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_does_not_block_forever() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        let api = MenderApi::with_read_timeout(server, "token", false, Duration::from_millis(100))
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(5), api.list_devices(1, 20)).await;
+        let error = result.expect("the request did not time out").unwrap_err();
+        assert!(is_transient(&error));
+    }
+
+    #[tokio::test]
+    async fn the_read_timeout_does_not_interrupt_an_upload() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for (delay, status, body) in [
+                (0, "200 OK", r#"{"status":"connected"}"#),
+                (500, "201 Created", ""),
+            ] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = [0_u8; 8192];
+                let _ = socket.read(&mut buffer).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                // Read what is left so that closing does not reset the connection.
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    socket.read_to_end(&mut Vec::new()),
+                )
+                .await;
+            }
+        });
+        let local = std::env::temp_dir().join(format!("menderctl-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&local, "content").unwrap();
+        let api = MenderApi::with_read_timeout(server, "token", false, Duration::from_millis(150))
+            .unwrap();
+        let result = api.upload_file("device", &local, "/tmp/file").await;
+        std::fs::remove_file(local).unwrap();
+        result.unwrap();
     }
 }

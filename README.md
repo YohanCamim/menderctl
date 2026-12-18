@@ -113,7 +113,8 @@ Configuration files use JSON:
 ```
 
 Effective precedence is: command-line arguments, `MENDER_SERVER` and
-`MENDER_TOKEN`, configuration file, then defaults.
+`MENDER_TOKEN`, configuration file, then defaults. A token file given with
+`--token` is the only token source used.
 
 The favorite device for each Mender server is stored separately in
 `$XDG_CONFIG_HOME/menderctl/favorites.json` (or
@@ -202,6 +203,11 @@ menderctl port-forward DEVICE_ID udp/5353:53
 menderctl cp ./config.toml DEVICE_ID:/etc/my-app/config.toml --yes
 menderctl cp DEVICE_ID:/var/log/my-app.log . --yes
 ```
+
+`port-forward` reconnects automatically when the connection to the device is lost,
+for example while the device reboots. Local ports stay open in the meantime, but
+established connections are closed. Each UDP client gets its own connection,
+released after 60 seconds without traffic.
 
 `deployments watch` retries temporary network and server errors. It exits with a
 non-zero status when the deployment finishes with failed, aborted, or
