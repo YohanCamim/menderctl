@@ -11,7 +11,7 @@ use dialoguer::{Confirm, Input, theme::ColorfulTheme};
 use tracing_subscriber::EnvFilter;
 
 use menderctl::{
-    api::MenderApi,
+    api::{MenderApi, is_transient},
     cli::{
         ArtifactsCommand, Cli, Command, CompletionShell, DeploymentsCommand, DevicesCommand,
         LoginArgs,
@@ -19,7 +19,7 @@ use menderctl::{
     config::{RuntimeConfig, save_token},
     favorite::Favorites,
     interactive,
-    models::sort_artifacts,
+    models::{Deployment, DeploymentStatistics, sort_artifacts},
     portforward, terminal, ui,
 };
 
@@ -278,25 +278,23 @@ async fn deployments(api: &MenderApi, command: DeploymentsCommand) -> Result<()>
         DeploymentsCommand::Watch {
             deployment_id,
             interval,
-        } => loop {
-            let (deployment, statistics) = tokio::try_join!(
-                api.deployment(&deployment_id),
-                api.deployment_statistics(&deployment_id)
-            )?;
-            ui::deployment_dashboard(&deployment, &statistics)?;
-            if deployment.is_finished() {
-                ui::success("Deployment finished.");
-                break;
-            }
+        } => {
             tokio::select! {
+                result = watch_deployment(
+                    api,
+                    &deployment_id,
+                    Duration::from_secs(interval),
+                    ui::deployment_dashboard,
+                ) => {
+                    result?;
+                    ui::success("Deployment finished.");
+                }
                 _ = tokio::signal::ctrl_c() => {
                     println!();
                     ui::warning("Deployment watch stopped; the deployment is still running.");
-                    break;
                 }
-                _ = tokio::time::sleep(Duration::from_secs(interval)) => {}
             }
-        },
+        }
         DeploymentsCommand::Cancel { deployment_id, yes } => {
             let deployment = api.deployment(&deployment_id).await?;
             if deployment.is_finished() {
@@ -313,6 +311,56 @@ async fn deployments(api: &MenderApi, command: DeploymentsCommand) -> Result<()>
                 ui::success("Deployment cancellation requested.");
             }
         }
+    }
+    Ok(())
+}
+
+/// Follow a deployment until it finishes. Temporary errors are retried once the
+/// first refresh has succeeded; devices left without the update are an error.
+async fn watch_deployment(
+    api: &MenderApi,
+    deployment_id: &str,
+    interval: Duration,
+    render: impl Fn(&Deployment, &DeploymentStatistics) -> Result<()>,
+) -> Result<()> {
+    const MAX_CONSECUTIVE_ERRORS: usize = 5;
+    let mut retries_left = 0;
+    loop {
+        // Statistics are read last so that they are final once the deployment is.
+        let refresh = async {
+            let deployment = api.deployment(deployment_id).await?;
+            let statistics = api.deployment_statistics(deployment_id).await?;
+            anyhow::Ok((deployment, statistics))
+        };
+        match refresh.await {
+            Ok((deployment, statistics)) => {
+                retries_left = MAX_CONSECUTIVE_ERRORS;
+                render(&deployment, &statistics)?;
+                if deployment.is_finished() {
+                    return ensure_devices_updated(&statistics);
+                }
+            }
+            Err(error) if retries_left > 0 && is_transient(&error) => {
+                retries_left -= 1;
+                ui::warning(format!("Refresh failed, retrying: {error:#}"));
+            }
+            Err(error) => return Err(error),
+        }
+        tokio::time::sleep(interval).await;
+    }
+}
+
+fn ensure_devices_updated(statistics: &DeploymentStatistics) -> Result<()> {
+    let DeploymentStatistics {
+        failure,
+        aborted,
+        noartifact,
+        ..
+    } = statistics;
+    if failure + aborted + noartifact > 0 {
+        bail!(
+            "deployment finished, but some devices were not updated: {failure} failed, {aborted} aborted, {noartifact} without a compatible artifact"
+        );
     }
     Ok(())
 }
@@ -352,7 +400,9 @@ async fn copy(api: &MenderApi, source: &str, destination: &str, yes: bool) -> Re
 
 fn parse_remote(value: &str) -> Option<(&str, &str)> {
     let (device, path) = value.split_once(':')?;
-    if device.is_empty() || path.is_empty() {
+    // A single letter is a Windows drive (`C:\file`), never a Mender device ID.
+    let is_drive = device.len() == 1 && device.as_bytes()[0].is_ascii_alphabetic();
+    if device.is_empty() || path.is_empty() || is_drive {
         None
     } else {
         Some((device, path))
@@ -387,4 +437,110 @@ fn init_logging(verbose: bool) {
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| filter.into()))
         .with_target(false)
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    const RUNNING: &str = r#"{"id":"d1","status":"inprogress"}"#;
+    const FINISHED: &str = r#"{"id":"d1","status":"finished"}"#;
+
+    /// Serve one response per connection; `None` drops the connection.
+    async fn watch(responses: Vec<Option<(&'static str, &'static str)>>) -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            for response in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = [0_u8; 8192];
+                let _ = socket.read(&mut buffer).await.unwrap();
+                if let Some((status, body)) = response {
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    socket.write_all(response.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        let api = MenderApi::new(server, "token", false).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(20),
+            watch_deployment(&api, "d1", Duration::from_millis(1), |_, _| Ok(())),
+        )
+        .await
+        .expect("the watch did not end")
+    }
+
+    #[tokio::test]
+    async fn watch_succeeds_when_every_device_is_updated() {
+        watch(vec![
+            Some(("200 OK", FINISHED)),
+            Some(("200 OK", r#"{"success":2,"already-installed":1}"#)),
+        ])
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn watch_fails_when_devices_were_not_updated() {
+        let error = watch(vec![
+            Some(("200 OK", FINISHED)),
+            Some(("200 OK", r#"{"success":2,"failure":1,"aborted":1}"#)),
+        ])
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("1 failed"), "{error}");
+        assert!(error.contains("1 aborted"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn watch_survives_temporary_errors() {
+        watch(vec![
+            Some(("200 OK", RUNNING)),
+            Some(("200 OK", "{}")),
+            None,
+            Some(("502 Bad Gateway", "")),
+            Some(("200 OK", FINISHED)),
+            Some(("200 OK", r#"{"success":1}"#)),
+        ])
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn watch_stops_on_a_permanent_error() {
+        let error = watch(vec![
+            Some(("200 OK", RUNNING)),
+            Some(("200 OK", "{}")),
+            Some(("401 Unauthorized", "")),
+            Some(("200 OK", FINISHED)),
+            Some(("200 OK", "{}")),
+        ])
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("401"), "{error}");
+    }
+
+    #[test]
+    fn windows_drive_paths_are_local() {
+        assert_eq!(parse_remote(r"C:\temp\app.conf"), None);
+        assert_eq!(parse_remote("d:/temp/app.conf"), None);
+    }
+
+    #[test]
+    fn device_paths_are_remote() {
+        assert_eq!(
+            parse_remote("1234-abcd:/etc/app.conf"),
+            Some(("1234-abcd", "/etc/app.conf"))
+        );
+    }
 }

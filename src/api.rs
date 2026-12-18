@@ -3,7 +3,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
 use indicatif::{ProgressBar, ProgressStyle};
 use reqwest::{Client, Response, StatusCode, multipart};
@@ -11,6 +11,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tokio::{fs, io::AsyncWriteExt};
 use tokio_util::io::ReaderStream;
+use uuid::Uuid;
 
 use crate::models::{
     Artifact, Deployment, DeploymentRequest, DeploymentStatistics, Device, DownloadLink,
@@ -565,9 +566,36 @@ async fn ensure_status(response: Response, expected: &[StatusCode]) -> Result<Re
     } else {
         ""
     };
-    Err(anyhow!(
-        "Mender returned HTTP {status} for {url}{request_id}{details}.{hint}"
-    ))
+    Err(HttpStatusError {
+        status,
+        message: format!("Mender returned HTTP {status} for {url}{request_id}{details}.{hint}"),
+    }
+    .into())
+}
+
+#[derive(Debug)]
+struct HttpStatusError {
+    status: StatusCode,
+    message: String,
+}
+
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HttpStatusError {}
+
+/// Whether the same request may succeed later: network failures, rate limiting,
+/// and server-side errors.
+pub fn is_transient(error: &anyhow::Error) -> bool {
+    if let Some(error) = error.downcast_ref::<HttpStatusError>() {
+        return error.status.is_server_error() || error.status == StatusCode::TOO_MANY_REQUESTS;
+    }
+    error
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(|error| !error.is_decode() && !error.is_builder())
 }
 
 fn truncate(value: &str, max: usize) -> String {
@@ -596,6 +624,8 @@ fn progress_bar(length: u64, enabled: bool, message: &'static str) -> ProgressBa
     progress
 }
 
+/// Download next to the destination, then move the complete file into place, so
+/// that a failed download never damages an existing file.
 async fn write_download(
     response: Response,
     destination: &Path,
@@ -608,9 +638,59 @@ async fn write_download(
     {
         fs::create_dir_all(parent).await?;
     }
-    let mut file = fs::File::create(destination)
+    let Ok(metadata) = fs::metadata(destination).await else {
+        return replace_with_download(response, destination, None, expected, show_progress).await;
+    };
+    // Opening without truncating checks that the existing file is writable.
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(destination)
         .await
-        .with_context(|| format!("failed to create {}", destination.display()))?;
+        .with_context(|| format!("failed to open {}", destination.display()))?;
+    if !metadata.is_file() {
+        // Devices and pipes, such as /dev/stdout, cannot be replaced.
+        return receive_download(response, file, expected, show_progress).await;
+    }
+    drop(file);
+    // Follow symbolic links instead of replacing them.
+    let destination = fs::canonicalize(destination).await?;
+    let permissions = Some(metadata.permissions());
+    replace_with_download(response, &destination, permissions, expected, show_progress).await
+}
+
+async fn replace_with_download(
+    response: Response,
+    destination: &Path,
+    permissions: Option<std::fs::Permissions>,
+    expected: u64,
+    show_progress: bool,
+) -> Result<()> {
+    let temporary = destination.with_file_name(format!(".menderctl-{}.part", Uuid::new_v4()));
+    let file = fs::File::create(&temporary)
+        .await
+        .with_context(|| format!("failed to create {}", temporary.display()))?;
+    let result = async {
+        if let Some(permissions) = permissions {
+            fs::set_permissions(&temporary, permissions).await?;
+        }
+        receive_download(response, file, expected, show_progress).await?;
+        fs::rename(&temporary, destination)
+            .await
+            .with_context(|| format!("failed to write {}", destination.display()))
+    }
+    .await;
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary).await;
+    }
+    result
+}
+
+async fn receive_download(
+    response: Response,
+    mut file: fs::File,
+    expected: u64,
+    show_progress: bool,
+) -> Result<()> {
     let progress = progress_bar(expected, show_progress, "Downloading");
     let mut received = 0_u64;
     let mut stream = response.bytes_stream();
@@ -660,7 +740,7 @@ mod tests {
         sync::oneshot,
     };
 
-    use super::MenderApi;
+    use super::{MenderApi, write_download};
 
     async fn mock_server(status: &str, body: &str) -> (String, oneshot::Receiver<String>) {
         mock_server_with_headers(status, body, "").await
@@ -823,5 +903,35 @@ mod tests {
                 .starts_with("PUT /api/management/v1/deployments/deployments/deployment-1/status")
         );
         assert!(request.contains(r#""status":"aborted""#));
+    }
+
+    async fn download_over_existing_file(expected: u64) -> (anyhow::Result<()>, String, usize) {
+        let directory = std::env::temp_dir().join(format!("menderctl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let destination = directory.join("app.conf");
+        std::fs::write(&destination, "original").unwrap();
+        let (server, _request) = mock_server("200 OK", "new").await;
+        let response = reqwest::get(server).await.unwrap();
+        let result = write_download(response, &destination, expected, false).await;
+        let contents = std::fs::read_to_string(&destination).unwrap();
+        let files = std::fs::read_dir(&directory).unwrap().count();
+        std::fs::remove_dir_all(directory).unwrap();
+        (result, contents, files)
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_download_keeps_the_existing_file() {
+        let (result, contents, files) = download_over_existing_file(100).await;
+        assert!(result.unwrap_err().to_string().contains("size mismatch"));
+        assert_eq!(contents, "original");
+        assert_eq!(files, 1, "the temporary file must be removed");
+    }
+
+    #[tokio::test]
+    async fn a_complete_download_replaces_the_existing_file() {
+        let (result, contents, files) = download_over_existing_file(3).await;
+        result.unwrap();
+        assert_eq!(contents, "new");
+        assert_eq!(files, 1);
     }
 }
