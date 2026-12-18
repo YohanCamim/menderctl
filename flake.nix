@@ -20,7 +20,7 @@
         let
           menderctl = pkgs.rustPlatform.buildRustPackage {
             pname = "menderctl";
-            version = "0.1.1";
+            version = "0.1.2";
 
             # Flake git : seuls les fichiers suivis par git sont copiés dans
             # le store (Cargo.toml, Cargo.lock, src/…).
