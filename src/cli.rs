@@ -77,7 +77,7 @@ pub enum Command {
     Completion { shell: CompletionShell },
 }
 
-#[derive(Clone, Debug, Args)]
+#[derive(Clone, Debug, Default, Args)]
 pub struct LoginArgs {
     #[arg(long)]
     pub username: Option<String>,

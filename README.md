@@ -70,6 +70,12 @@ Log in with your Mender account:
 menderctl --server https://hosted.mender.io login --username you@example.com
 ```
 
+This step is optional: when no token is available for the server, or when the
+saved one has expired, commands run from a terminal log in first, then continue.
+Accounts with two-factor authentication must use
+`menderctl login --2fa-code CODE`. Without a terminal, or when a token is given
+explicitly, a missing or rejected token remains an error.
+
 Each server has its own token, stored in `mender/tokens/` inside the user cache
 directory: `$XDG_CACHE_HOME` or `~/.cache` on Linux, `~/Library/Caches` on macOS,
 and `%LOCALAPPDATA%` on Windows. A token is never reused for another server.

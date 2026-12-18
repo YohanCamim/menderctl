@@ -15,6 +15,8 @@ const DEFAULT_SERVER: &str = "https://hosted.mender.io";
 pub struct RuntimeConfig {
     pub server: String,
     pub token: Option<String>,
+    /// Whether the token comes from a previous login, so that a new one replaces it.
+    pub token_is_saved: bool,
     pub token_path: PathBuf,
     pub skip_verify: bool,
     pub login_username: Option<String>,
@@ -49,21 +51,23 @@ impl RuntimeConfig {
             .token
             .clone()
             .unwrap_or_else(|| default_token_path(&server));
-        let token = if cli.token.is_some() {
-            read_token(&token_path).ok()
+        let given_token = if cli.token.is_some() {
+            None
         } else {
             cli.token_value
                 .clone()
                 .or_else(|| env::var("MENDER_TOKEN").ok())
                 .or(file_config.token_value)
-                .or_else(|| read_token(&token_path).ok())
         };
+        let token_is_saved = cli.token.is_none() && given_token.is_none();
+        let token = given_token.or_else(|| read_token(&token_path).ok());
         let login_username = env::var("MENDER_USERNAME").ok().or(file_config.username);
         let login_password = env::var("MENDER_PASSWORD").ok().or(file_config.password);
 
         Ok(Self {
             server,
             token,
+            token_is_saved,
             token_path,
             skip_verify: cli.skip_verify,
             login_username,
