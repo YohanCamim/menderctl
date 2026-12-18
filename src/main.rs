@@ -11,7 +11,7 @@ use dialoguer::{Confirm, Input, theme::ColorfulTheme};
 use tracing_subscriber::EnvFilter;
 
 use menderctl::{
-    api::{MenderApi, is_transient},
+    api::{MenderApi, is_token_rejected, is_transient},
     cli::{
         ArtifactsCommand, Cli, Command, CompletionShell, DeploymentsCommand, DevicesCommand,
         LoginArgs,
@@ -43,6 +43,9 @@ async fn try_main() -> Result<()> {
         return Ok(());
     }
     let config = RuntimeConfig::resolve(&cli)?;
+    // Scripts must fail instead of waiting for a prompt, and a wrong --token path
+    // must be reported instead of being created.
+    let can_login = io::stdin().is_terminal() && cli.token.is_none();
     if cli.favorite {
         let favorite = Favorites::load()?
             .for_server(&config.server)
@@ -53,24 +56,19 @@ async fn try_main() -> Result<()> {
                     config.server
                 )
             })?;
-        let token = config.require_token()?.to_owned();
-        let api = MenderApi::new(&config.server, &token, config.skip_verify)?;
-        return terminal::run(
-            &api,
-            &config.server,
-            &token,
-            config.skip_verify,
-            &favorite.id,
-        )
+        return with_token(&config, can_login, async |api, token| {
+            terminal::run(api, &config.server, token, config.skip_verify, &favorite.id).await
+        })
         .await;
     }
     match cli.command.clone().unwrap_or(Command::Interactive) {
         Command::Completion { shell } => completion(shell),
         Command::Login(args) => login(&config, args).await,
         command => {
-            let token = config.require_token()?.to_owned();
-            let api = MenderApi::new(&config.server, &token, config.skip_verify)?;
-            dispatch_authenticated(command, &config, &api, &token).await
+            with_token(&config, can_login, async |api, token| {
+                dispatch_authenticated(command.clone(), &config, api, token).await
+            })
+            .await
         }
     }
 }
@@ -135,7 +133,56 @@ async fn dispatch_authenticated(
     }
 }
 
+/// Run an authenticated command. When the server rejects the saved token, usually
+/// because it expired, log in and run the command once more.
+async fn with_token(
+    config: &RuntimeConfig,
+    can_login: bool,
+    run: impl AsyncFn(&MenderApi, &str) -> Result<()>,
+) -> Result<()> {
+    let token = authenticate(config, can_login).await?;
+    let api = MenderApi::new(&config.server, &token, config.skip_verify)?;
+    match run(&api, &token).await {
+        Err(error) if can_login && config.token_is_saved && is_token_rejected(&error) => {
+            ui::warning(format!(
+                "The saved token was rejected by {}; logging in again.",
+                config.server
+            ));
+            let token = request_token(config, LoginArgs::default()).await?;
+            let api = MenderApi::new(&config.server, &token, config.skip_verify)?;
+            run(&api, &token).await
+        }
+        result => result,
+    }
+}
+
+/// Return the configured token, or log in first when there is none.
+async fn authenticate(config: &RuntimeConfig, can_login: bool) -> Result<String> {
+    match config.require_token() {
+        Ok(token) => Ok(token.to_owned()),
+        Err(error) if !can_login => Err(error),
+        Err(_) => {
+            // Written to stderr: the standard output belongs to the command.
+            ui::warning(format!(
+                "No token is available for {}; logging in.",
+                config.server
+            ));
+            request_token(config, LoginArgs::default()).await
+        }
+    }
+}
+
 async fn login(config: &RuntimeConfig, args: LoginArgs) -> Result<()> {
+    request_token(config, args).await?;
+    ui::success(format!(
+        "Login successful; token saved to {}.",
+        config.token_path.display()
+    ));
+    Ok(())
+}
+
+/// Log in, asking for the missing credentials, and save the token.
+async fn request_token(config: &RuntimeConfig, args: LoginArgs) -> Result<String> {
     let theme = ColorfulTheme::default();
     let username = match args.username.or_else(|| config.login_username.clone()) {
         Some(username) => username,
@@ -156,11 +203,8 @@ async fn login(config: &RuntimeConfig, args: LoginArgs) -> Result<()> {
     )
     .await?;
     save_token(&config.token_path, &token)?;
-    ui::success(format!(
-        "Login successful; token saved to {}.",
-        config.token_path.display()
-    ));
-    Ok(())
+    let token = String::from_utf8(token).context("the server returned an invalid token")?;
+    Ok(token.trim().to_owned())
 }
 
 async fn artifacts(api: &MenderApi, command: ArtifactsCommand) -> Result<()> {
@@ -528,6 +572,148 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("401"), "{error}");
+    }
+
+    fn config_without_token(server: String) -> RuntimeConfig {
+        RuntimeConfig {
+            server,
+            token: None,
+            token_is_saved: true,
+            token_path: std::env::temp_dir().join(format!("menderctl-{}", uuid::Uuid::new_v4())),
+            skip_verify: false,
+            login_username: Some("user".into()),
+            login_password: Some("password".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_token_triggers_a_login() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let config = config_without_token(format!("http://{}", listener.local_addr().unwrap()));
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buffer = [0_u8; 8192];
+            let read = socket.read(&mut buffer).await.unwrap();
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nnew-token\n",
+                )
+                .await
+                .unwrap();
+            String::from_utf8_lossy(&buffer[..read]).into_owned()
+        });
+        assert_eq!(authenticate(&config, true).await.unwrap(), "new-token");
+        assert!(server.await.unwrap().contains("/useradm/auth/login"));
+        assert_eq!(
+            std::fs::read_to_string(&config.token_path).unwrap().trim(),
+            "new-token"
+        );
+        std::fs::remove_file(&config.token_path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_missing_token_is_an_error_when_login_is_not_possible() {
+        let config = config_without_token("http://127.0.0.1:1".into());
+        let error = authenticate(&config, false).await.unwrap_err().to_string();
+        assert!(error.contains("no token is available"), "{error}");
+        assert!(!config.token_path.exists());
+    }
+
+    #[tokio::test]
+    async fn an_existing_token_does_not_trigger_a_login() {
+        let mut config = config_without_token("http://127.0.0.1:1".into());
+        config.token = Some("existing".into());
+        assert_eq!(authenticate(&config, true).await.unwrap(), "existing");
+    }
+
+    /// List devices with a stale token; return the result and the requests received.
+    async fn list_with_a_stale_token(
+        token_is_saved: bool,
+        can_login: bool,
+        responses: &'static [(&'static str, &'static str)],
+    ) -> (Result<()>, Vec<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut config = config_without_token(format!("http://{}", listener.local_addr().unwrap()));
+        config.token = Some("stale".into());
+        config.token_is_saved = token_is_saved;
+        let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = requests.clone();
+        let server = tokio::spawn(async move {
+            for (status, body) in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = [0_u8; 8192];
+                let read = socket.read(&mut buffer).await.unwrap();
+                let request = String::from_utf8_lossy(&buffer[..read]).to_lowercase();
+                received.lock().unwrap().push(request);
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let result = with_token(&config, can_login, async |api, _| {
+            api.list_devices_raw(1, 1).await.map(|_| ())
+        })
+        .await;
+        server.abort();
+        let _ = std::fs::remove_file(&config.token_path);
+        let requests = requests.lock().unwrap().clone();
+        (result, requests)
+    }
+
+    #[tokio::test]
+    async fn a_rejected_saved_token_is_renewed_and_the_command_retried() {
+        let (result, requests) = list_with_a_stale_token(
+            true,
+            true,
+            &[
+                ("401 Unauthorized", ""),
+                ("200 OK", "renewed"),
+                ("200 OK", "[]"),
+            ],
+        )
+        .await;
+        result.unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[0].contains("bearer stale"));
+        assert!(requests[1].contains("/useradm/auth/login"));
+        assert!(requests[2].contains("bearer renewed"));
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_is_renewed_only_once() {
+        let (result, requests) = list_with_a_stale_token(
+            true,
+            true,
+            &[
+                ("401 Unauthorized", ""),
+                ("200 OK", "renewed"),
+                ("401 Unauthorized", ""),
+            ],
+        )
+        .await;
+        assert!(is_token_rejected(&result.unwrap_err()));
+        assert_eq!(requests.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_token_is_not_renewed_when_given_explicitly_or_without_a_terminal() {
+        for (token_is_saved, can_login) in [(false, true), (true, false)] {
+            let (result, requests) =
+                list_with_a_stale_token(token_is_saved, can_login, &[("401 Unauthorized", "")])
+                    .await;
+            assert!(is_token_rejected(&result.unwrap_err()));
+            assert_eq!(requests.len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_permissions_do_not_trigger_a_login() {
+        let (result, requests) =
+            list_with_a_stale_token(true, true, &[("403 Forbidden", "")]).await;
+        assert!(result.unwrap_err().to_string().contains("403"));
+        assert_eq!(requests.len(), 1);
     }
 
     #[test]

@@ -617,6 +617,13 @@ pub fn is_unauthorized(error: &anyhow::Error) -> bool {
         })
 }
 
+/// Whether the server no longer accepts the token, so that a new login may help.
+pub fn is_token_rejected(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<HttpStatusError>()
+        .is_some_and(|error| error.status == StatusCode::UNAUTHORIZED)
+}
+
 /// Whether the same request may succeed later: network failures, rate limiting,
 /// and server-side errors.
 pub fn is_transient(error: &anyhow::Error) -> bool {
