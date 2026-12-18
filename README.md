@@ -70,8 +70,12 @@ Log in with your Mender account:
 menderctl --server https://hosted.mender.io login --username you@example.com
 ```
 
-The token is stored in `$XDG_CACHE_HOME/mender/authtoken`, or in
-`$HOME/.cache/mender/authtoken` when `XDG_CACHE_HOME` is not set.
+Each server has its own token, stored in `mender/tokens/` inside the user cache
+directory: `$XDG_CACHE_HOME` or `~/.cache` on Linux, `~/Library/Caches` on macOS,
+and `%LOCALAPPDATA%` on Windows. A token is never reused for another server.
+
+Versions up to 0.1.1 shared a single `mender/authtoken` file between servers. It
+is no longer read by default: log in again once for each server.
 
 For automation, provide an API token without writing a file:
 
@@ -198,6 +202,10 @@ menderctl port-forward DEVICE_ID udp/5353:53
 menderctl cp ./config.toml DEVICE_ID:/etc/my-app/config.toml --yes
 menderctl cp DEVICE_ID:/var/log/my-app.log . --yes
 ```
+
+`deployments watch` retries temporary network and server errors. It exits with a
+non-zero status when the deployment finishes with failed, aborted, or
+incompatible devices.
 
 Global options can be placed before or after a subcommand.
 

@@ -44,7 +44,10 @@ impl RuntimeConfig {
             .unwrap_or_else(|| DEFAULT_SERVER.to_owned());
         let server = normalize_server(&server)?;
 
-        let token_path = cli.token.clone().unwrap_or_else(default_token_path);
+        let token_path = cli
+            .token
+            .clone()
+            .unwrap_or_else(|| default_token_path(&server));
         let token = cli
             .token_value
             .clone()
@@ -68,16 +71,24 @@ impl RuntimeConfig {
         self.token
             .as_deref()
             .filter(|token| !token.is_empty())
-            .context("no token is available; run `menderctl login` or use --token-value")
+            .with_context(|| {
+                format!(
+                    "no token is available for {}; run `menderctl login` or use --token-value",
+                    self.server
+                )
+            })
     }
 }
 
-pub fn default_token_path() -> PathBuf {
+/// Tokens are stored per server so that one is never sent to another server.
+pub fn default_token_path(server: &str) -> PathBuf {
+    let file_name: String = url::form_urlencoded::byte_serialize(server.as_bytes()).collect();
     dirs::cache_dir()
         .or_else(|| dirs::home_dir().map(|home| home.join(".cache")))
         .unwrap_or_else(|| PathBuf::from("."))
         .join("mender")
-        .join("authtoken")
+        .join("tokens")
+        .join(file_name)
 }
 
 pub fn save_token(path: &PathBuf, token: &[u8]) -> Result<()> {
@@ -154,7 +165,29 @@ fn set_private_permissions(_path: &PathBuf) -> Result<()> {
 mod tests {
     use std::path::Path;
 
-    use super::{config_candidates, normalize_server};
+    use clap::Parser;
+
+    use super::{RuntimeConfig, config_candidates, normalize_server};
+    use crate::cli::Cli;
+
+    fn token_path(args: &[&str]) -> std::path::PathBuf {
+        let cli = Cli::parse_from([&["menderctl"], args].concat());
+        RuntimeConfig::resolve(&cli).unwrap().token_path
+    }
+
+    #[test]
+    fn each_server_has_its_own_stored_token() {
+        let one = token_path(&["--server", "https://one.example"]);
+        let two = token_path(&["--server", "https://two.example"]);
+        assert_ne!(one, two);
+        assert_eq!(one, token_path(&["--server", "one.example/"]));
+    }
+
+    #[test]
+    fn an_explicit_token_file_is_used_for_any_server() {
+        let path = token_path(&["--server", "https://one.example", "--token", "my-token"]);
+        assert_eq!(path, Path::new("my-token"));
+    }
 
     #[test]
     fn adds_https_when_the_scheme_is_missing() {
