@@ -20,12 +20,12 @@ pub struct Cli {
     #[arg(short = 'k', long, global = true)]
     pub skip_verify: bool,
 
-    /// File containing the JWT token.
+    /// File containing the JWT token. Takes precedence over MENDER_TOKEN.
     #[arg(long, global = true)]
     pub token: Option<PathBuf>,
 
-    /// JWT token or API key.
-    #[arg(long, global = true, env = "MENDER_TOKEN", hide_env_values = true)]
+    /// JWT token or API key. Defaults to the MENDER_TOKEN environment variable.
+    #[arg(long, global = true)]
     pub token_value: Option<String>,
 
     /// Enable diagnostic logging.
